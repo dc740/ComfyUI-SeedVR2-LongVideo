@@ -121,6 +121,19 @@ def request(base, path, data=None):
         return json.load(response)
 
 
+def free_worker_memory(base):
+    # /free returns an empty body, so the JSON-parsing request() helper cannot be reused.
+    req = urllib.request.Request(base.rstrip("/") + "/free",
+                                 data=json.dumps({"unload_models": True,
+                                                  "free_memory": True}).encode(),
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS):
+            pass
+    except (OSError, ValueError) as exc:
+        print(f"Free-memory request failed on {base}: {exc}", file=sys.stderr, flush=True)
+
+
 def has_prefix(prompt, prefix):
     return any(node.get("class_type") == "VHS_VideoCombine"
                and node.get("inputs", {}).get("filename_prefix") == prefix
@@ -239,6 +252,8 @@ def process_section(base, template, section, folder, prefix_root, source, fps):
     write_json(marker_path(folder, section),
                {"section": section, "video": str(video.relative_to(folder.resolve()))})
     print(f"Completed section {section['index']}", flush=True)
+    # The worker queue is now empty; /free applies before the next section starts.
+    free_worker_memory(base)
 
 
 def claim_section(folder, section, fps):
