@@ -29,6 +29,7 @@ END_SECTION = None  # Exclusive; None means the end of the video.
 WORKER_URLS = []  # ComfyUI proxy URLs for this machine.
 POLL_SECONDS = 10
 HTTP_TIMEOUT_SECONDS = 660
+TRUST_MARKERS = False  # Skip decode validation for sections with existing markers.
 
 
 def run(*args):
@@ -199,6 +200,8 @@ def completed(folder, section, fps):
     path = (folder / data["video"]).resolve()
     if not path.is_relative_to(folder.resolve()):
         raise ValueError(f"Section video is outside the checkpoint directory: {path}")
+    if TRUST_MARKERS:
+        return path.is_file()
     try:
         validate_video(path, section["load_end"] - section["load_start"], fps, "prores")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
@@ -338,8 +341,12 @@ def main():
     parser.add_argument("--end-section", type=int, default=END_SECTION, help="Last section number, exclusive")
     parser.add_argument("--plan", action="store_true", help="Print section frame ranges without submitting jobs")
     parser.add_argument("--assemble-only", action="store_true")
+    parser.add_argument("--trust-markers", action="store_true",
+                        help="Trust existing section markers; assembly still validates every section")
     parser.add_argument("--final", type=Path, help="Final MKV path; must not exist")
     args = parser.parse_args()
+    global TRUST_MARKERS
+    TRUST_MARKERS = args.trust_markers
     args.worker = [url.rstrip("/") for url in
                    (args.worker or ([] if args.plan or args.assemble_only else WORKER_URLS))]
     if args.plan and (args.assemble_only or args.worker):
