@@ -14,6 +14,7 @@ import run_sections as sections
 def prompt():
     return {
         "1": {"class_type": "SeedVR2LongVideoInput", "inputs": {"video": "input.mov"}},
+        "5": {"class_type": "VHS_BatchManager", "inputs": {"frames_per_batch": 29}},
         "2": {"class_type": "VHS_LoadVideoPath", "inputs": {
             "skip_first_frames": 0, "frame_load_cap": 0,
             "force_rate": 0, "select_every_nth": 1}},
@@ -41,9 +42,11 @@ class SectionTests(unittest.TestCase):
         self.assertEqual(result["2"]["inputs"]["frame_load_cap"], 623)
         self.assertEqual(result["1"]["inputs"]["video"], "source.mov")
         self.assertEqual(result["3"]["inputs"]["filename_prefix"], "job/part")
+        self.assertEqual(result["5"]["inputs"]["section_token"], "job/part")
         self.assertTrue(result["3"]["inputs"]["save_output"])
         self.assertNotIn("4", result)
         self.assertEqual(template["2"]["inputs"]["skip_first_frames"], 0)
+        self.assertNotIn("section_token", template["5"]["inputs"])
 
     def test_out_of_order_checkpoints_do_not_skip_missing_sections(self):
         parts = sections.sections(4000, Fraction(30))
@@ -66,6 +69,19 @@ class SectionTests(unittest.TestCase):
                                 {"section": part, "video": "partial.mov"})
             with mock.patch.object(sections, "validate_video", side_effect=OSError("bad file")):
                 self.assertFalse(sections.completed(folder, part, Fraction(30)))
+
+    def test_checkpoint_can_validate_source_position(self):
+        part = sections.sections(1000, Fraction(30))[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            video = folder / "section.mov"
+            video.touch()
+            sections.write_json(sections.marker_path(folder, part),
+                                {"section": part, "video": video.name})
+            with mock.patch.object(sections, "validate_video"), \
+                 mock.patch.object(sections, "validate_section_position") as position:
+                self.assertTrue(sections.completed(folder, part, Fraction(30), Path("source.mov")))
+            position.assert_called_once_with(video.resolve(), Path("source.mov"), part, Fraction(30))
 
     def test_checkpoint_path_cannot_escape_directory(self):
         part = sections.sections(100, Fraction(30))[0]
@@ -155,6 +171,42 @@ class SectionTests(unittest.TestCase):
             data = json.loads(sections.marker_path(folder, part).read_text())
             self.assertEqual(data["video"], "output.mov")
 
+    def test_requested_position_check_runs_before_marking_complete(self):
+        part = sections.sections(1000, Fraction(30))[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            video = folder / "output.mov"
+            video.touch()
+            with mock.patch.object(sections, "request", return_value={"prompt_id": "id"}), \
+                 mock.patch.object(sections, "await_section", return_value=video), \
+                 mock.patch.object(sections, "validate_video"), \
+                 mock.patch.object(sections, "validate_section_position") as position:
+                sections.process_section("http://proxy", prompt(), part, folder, "job",
+                                         Path("source.mov"), Fraction(30), True)
+            position.assert_called_once_with(video.resolve(), Path("source.mov"), part, Fraction(30))
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires ffmpeg")
+    def test_position_validation_accepts_matching_and_rejects_shifted_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / "source.mov"
+            correct = folder / "correct.mov"
+            wrong = folder / "wrong.mov"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            "testsrc=size=64x64:rate=30:duration=3", "-pix_fmt", "yuv422p10le",
+                            "-c:v", "prores_ks", str(source)], check=True)
+            enhance = "scale=128:128:flags=lanczos,eq=contrast=1.05:saturation=1.1,unsharp=5:5:0.5"
+            subprocess.run(["ffmpeg", "-v", "error", "-ss", "1", "-i", str(source),
+                            "-vf", enhance, "-pix_fmt", "yuv422p10le", "-c:v", "prores_ks",
+                            str(correct)], check=True)
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(source),
+                            "-vf", enhance, "-pix_fmt", "yuv422p10le", "-c:v", "prores_ks",
+                            str(wrong)], check=True)
+            part = {"index": 1, "start": 30, "end": 60, "load_start": 30, "load_end": 70}
+            sections.validate_section_position(correct, source, part, Fraction(30))
+            with self.assertRaises(ValueError):
+                sections.validate_section_position(wrong, source, part, Fraction(30))
+
     def test_assemble_only_does_not_require_workers(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -165,13 +217,15 @@ class SectionTests(unittest.TestCase):
             args = ["run_sections.py", "--source", str(source), "--prompt", str(template),
                     "--output-root", str(folder), "--assemble-only", "--final", str(folder / "final.mkv")]
             with mock.patch.object(sections.sys, "argv", args), \
-                 mock.patch.object(sections, "probe", return_value=({}, 100, Fraction(30))), \
-                 mock.patch.object(sections, "completed", return_value=True), \
+                 mock.patch.object(sections, "probe", return_value=({}, 1000, Fraction(30))), \
+                 mock.patch.object(sections, "completed", return_value=True) as completed, \
                  mock.patch.object(sections, "request") as request, \
                  mock.patch.object(sections, "assemble") as assemble:
                 sections.main()
             request.assert_not_called()
             assemble.assert_called_once()
+            self.assertEqual([call.args[3] for call in completed.call_args_list[:2]],
+                             [None, source.resolve()])
 
     def test_assembly_trims_context_and_maps_original_audio(self):
         parts = sections.sections(800, Fraction(30))

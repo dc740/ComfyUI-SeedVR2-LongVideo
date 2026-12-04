@@ -30,6 +30,8 @@ WORKER_URLS = []  # ComfyUI proxy URLs for this machine.
 POLL_SECONDS = 10
 HTTP_TIMEOUT_SECONDS = 660
 TRUST_MARKERS = False  # Skip decode validation for sections with existing markers.
+POSITION_CHECK_SIZE = 32
+POSITION_CHECK_MAX_DIFF = 0.04
 
 
 def run(*args):
@@ -95,6 +97,9 @@ def node_id(prompt, kind):
 
 def section_prompt(template, section, prefix, source):
     prompt = copy.deepcopy(template)
+    manager = prompt[node_id(prompt, "VHS_BatchManager")]["inputs"]
+    # Undeclared scalar inputs still participate in ComfyUI's output-cache signature.
+    manager["section_token"] = prefix
     input_node = prompt[node_id(prompt, "SeedVR2LongVideoInput")]["inputs"]
     input_node["video"] = source.name
     loader = prompt[node_id(prompt, "VHS_LoadVideoPath")]["inputs"]
@@ -120,19 +125,6 @@ def request(base, path, data=None):
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as response:
         return json.load(response)
-
-
-def free_worker_memory(base):
-    # /free returns an empty body, so the JSON-parsing request() helper cannot be reused.
-    req = urllib.request.Request(base.rstrip("/") + "/free",
-                                 data=json.dumps({"unload_models": True,
-                                                  "free_memory": True}).encode(),
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS):
-            pass
-    except (OSError, ValueError) as exc:
-        print(f"Free-memory request failed on {base}: {exc}", file=sys.stderr, flush=True)
 
 
 def has_prefix(prompt, prefix):
@@ -186,11 +178,39 @@ def validate_video(path, frames, fps, codec=None):
     return stream
 
 
+def frame_thumbnail(path, frame, fps):
+    timestamp = float(Fraction(frame, 1) / fps)
+    data = subprocess.run(
+        ["ffmpeg", "-v", "error", "-xerror", "-ss", f"{timestamp:.9f}",
+         "-i", str(path), "-map", "0:v:0", "-frames:v", "1",
+         "-vf", f"scale={POSITION_CHECK_SIZE}:{POSITION_CHECK_SIZE}:flags=area,format=rgb24",
+         "-f", "rawvideo", "-"],
+        check=True, capture_output=True).stdout
+    expected = POSITION_CHECK_SIZE * POSITION_CHECK_SIZE * 3
+    if len(data) != expected:
+        raise ValueError(f"Cannot decode frame {frame} from {path}")
+    return data
+
+
+def validate_section_position(video, source, section, fps):
+    # Tiny area-averaged frames retain scene composition without comparing generated detail.
+    frames = section["load_end"] - section["load_start"]
+    # A mid-chain restart can still have the correct first frame.
+    for offset in sorted({0, frames // 2}):
+        expected = frame_thumbnail(source, section["load_start"] + offset, fps)
+        actual = frame_thumbnail(video, offset, fps)
+        difference = sum(abs(a - b) for a, b in zip(actual, expected)) / len(actual) / 255
+        if difference > POSITION_CHECK_MAX_DIFF:
+            raise ValueError(f"Section {section['index']} output frame {offset} does not match "
+                             f"source frame {section['load_start'] + offset} "
+                             f"(mean frame difference {difference:.3f})")
+
+
 def marker_path(folder, section):
     return folder / f"section-{section['index']:06d}.json"
 
 
-def completed(folder, section, fps):
+def completed(folder, section, fps, position_source=None):
     marker = marker_path(folder, section)
     if not marker.exists():
         return False
@@ -204,6 +224,8 @@ def completed(folder, section, fps):
         return path.is_file()
     try:
         validate_video(path, section["load_end"] - section["load_start"], fps, "prores")
+        if position_source is not None:
+            validate_section_position(path, position_source, section, fps)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"Section {section['index']} needs to be regenerated: {exc}", file=sys.stderr)
         return False
@@ -237,7 +259,7 @@ def job_id(source, template, total, fps):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:20]
 
 
-def process_section(base, template, section, folder, prefix_root, source, fps):
+def process_section(base, template, section, folder, prefix_root, source, fps, check_position=False):
     prefix = f"{prefix_root}/section-{section['index']:06d}-{uuid.uuid4().hex}"
     prompt = section_prompt(template, section, prefix, source)
     response = request(base, "/prompt", {
@@ -250,16 +272,16 @@ def process_section(base, template, section, folder, prefix_root, source, fps):
     if not video.is_relative_to(folder.resolve()):
         raise ValueError(f"ComfyUI output is outside the checkpoint directory: {video}")
     validate_video(video, section["load_end"] - section["load_start"], fps, "prores")
+    if check_position:
+        validate_section_position(video, source, section, fps)
     with video.open("rb") as f:
         os.fsync(f.fileno())
     write_json(marker_path(folder, section),
                {"section": section, "video": str(video.relative_to(folder.resolve()))})
     print(f"Completed section {section['index']}", flush=True)
-    # The worker queue is now empty; /free applies before the next section starts.
-    free_worker_memory(base)
 
 
-def claim_section(folder, section, fps):
+def claim_section(folder, section, fps, position_source=None):
     lock = (folder / f"section-{section['index']:06d}.lock").open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -267,7 +289,7 @@ def claim_section(folder, section, fps):
         lock.close()
         return None
     try:
-        if completed(folder, section, fps):
+        if completed(folder, section, fps, position_source):
             lock.close()
             return None
     except Exception:
@@ -343,6 +365,8 @@ def main():
     parser.add_argument("--assemble-only", action="store_true")
     parser.add_argument("--trust-markers", action="store_true",
                         help="Trust existing section markers; assembly still validates every section")
+    parser.add_argument("--no-content-check", action="store_true",
+                        help="Skip source-position validation of the first nonzero section")
     parser.add_argument("--final", type=Path, help="Final MKV path; must not exist")
     args = parser.parse_args()
     global TRUST_MARKERS
@@ -398,7 +422,14 @@ def main():
                         raise RuntimeError(f"A section is already active on {base}; wait for it to finish")
                     raise RuntimeError(f"ComfyUI is busy on {base}; wait for its queue to clear")
         selected = parts if args.assemble_only else parts[args.start_section:end]
-        pending = [part for part in selected if not completed(folder, part, fps)]
+        position_check = None if args.no_content_check else next(
+            (part["index"] for part in selected if part["index"] > 0), None)
+
+        def position_source(part):
+            return source if part["index"] == position_check else None
+
+        pending = [part for part in selected
+                   if not completed(folder, part, fps, position_source(part))]
         print(f"{len(selected) - len(pending)}/{len(selected)} selected sections verified "
               f"({len(parts)} total, job {identity})", flush=True)
         if args.assemble_only and pending:
@@ -410,10 +441,11 @@ def main():
 
                 def submit_next(base):
                     for part in remaining:
-                        lock = claim_section(folder, part, fps)
+                        lock = claim_section(folder, part, fps, position_source(part))
                         if lock is not None:
                             future = pool.submit(process_claimed_section, lock, base, template, part,
-                                                 folder, prefix_root, source, fps)
+                                                 folder, prefix_root, source, fps,
+                                                 part["index"] == position_check)
                             active[future] = base
                             return
 
@@ -425,10 +457,10 @@ def main():
                         base = active.pop(future)
                         future.result()
                         submit_next(base)
-        if not all(completed(folder, part, fps) for part in selected):
+        if not all(completed(folder, part, fps, position_source(part)) for part in selected):
             raise RuntimeError("Some selected sections are unfinished or claimed by another controller")
         if final:
-            if not all(completed(folder, part, fps) for part in parts):
+            if not all(completed(folder, part, fps, position_source(part)) for part in parts):
                 print("Selected sections complete; remaining sections are needed for final assembly", flush=True)
             else:
                 assemble(folder, parts, source, fps, final)

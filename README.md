@@ -53,6 +53,11 @@ rendering settings identify the job; changing them creates a separate job.
 the defaults without modifying a deployed checkout. When machines share output
 storage, it must support advisory file locks.
 
+MetaBatch depends on ComfyUI's object cache surviving requeued prompts. Do not
+use `--cache-none` or executor-cache resets such as `/free` with `free_memory`
+during a render; if intermediate memory must be bounded, start ComfyUI with a
+small output cache such as `--cache-lru 2` or `--cache-ram 2 8` instead.
+
 To assemble sections rendered on separate machines, copy their completed
 `section-*.json` files **and the videos referenced by those files** into the
 same `OUTPUT/seedvr-sections/<job-id>/` directory. Preserve their relative
